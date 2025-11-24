@@ -12,7 +12,12 @@ import { calComService, CreateBookingParams } from "../services/calCom";
 import { emailService } from "../services/email";
 import { twilioService } from "../services/twilio";
 
-const beginSentence = `Hello and welcome to EQ Horseboxes… I’m Amelia - How may I assist you today? • Horsebox enquiries • Scheduling a viewing • Horse shows & events • Solving any issue`;
+const beginSentence = `Hello and welcome to EQ Horseboxes… I’m Amelia - How may I assist you today?
+
+• Horsebox enquiries
+• Scheduling a viewing
+• Horse shows & events
+• Solving any issue`;
 
 const defaultEventTypeId = process.env.CAL_EVENT_TYPE_ID
   ? Number(process.env.CAL_EVENT_TYPE_ID)
