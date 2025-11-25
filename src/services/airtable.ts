@@ -17,6 +17,8 @@ export interface ProductInfo {
   displayName?: string;
   tonnage?: string | number;
   year?: string | number;
+  yearRegistered?: string | number;
+  yearBuilt?: string | number;
   condition?: string;
   availability?: string;
   blurb?: string;
@@ -24,6 +26,13 @@ export interface ProductInfo {
   url?: string;
   mediaUrl?: string;
   priceNote?: string;
+  stalls?: string | number;
+  sleeps?: string | number;
+  popouts?: string | number;
+  dimensions?: string;
+  chassis?: string;
+  livingArea?: string;
+  horseArea?: string;
 }
 
 class AirtableService {
@@ -43,11 +52,6 @@ class AirtableService {
 
   private escapeFormulaValue(value: string): string {
     return value.replace(/"/g, '\\"');
-  }
-
-  private buildFilter(search: string): string {
-    const safe = this.escapeFormulaValue(search.toLowerCase());
-    return `FIND("${safe}", LOWER({Display name}&" "&{Name}&" "&{Model}&" "&{Category}&" "&{SKU}))`;
   }
 
   private async fetchJson(path: string, params?: Record<string, string>) {
@@ -78,6 +82,9 @@ class AirtableService {
 
   private normalize(record: AirtableRecord): ProductInfo {
     const fields = record.fields || {};
+    const rawModel = fields["Model"] ?? fields["model"];
+    const model = Array.isArray(rawModel) ? rawModel.join(" ") : rawModel;
+
     const attachments =
       (fields["Media"] as any[]) ||
       (fields["Images"] as any[]) ||
@@ -102,13 +109,29 @@ class AirtableService {
 
     return {
       id: record.id,
-      name: fields["Name"],
-      model: fields["Model"],
-      displayName: fields["Display name"] || fields["Name"] || fields["Model"],
-      tonnage: fields["Tonnage"] || fields["Weight"] || fields["Weight (tonnes)"],
+      name: fields["Name"] || fields["displayName"],
+      model,
+      displayName:
+        fields["displayName"] ||
+        fields["Display name"] ||
+        fields["Name"] ||
+        fields["Model"] ||
+        fields["model"],
+      tonnage:
+        fields["Tonnage"] ||
+        fields["Weight"] ||
+        fields["Weight (tonnes)"] ||
+        fields["tonnage"],
       year: fields["Year"],
+      yearRegistered: fields["Year Registered"],
+      yearBuilt: fields["Year Built"],
       condition: fields["Condition"] || fields["Status"] || fields["Type"],
-      availability: fields["Availability"] || fields["Stock status"],
+      availability:
+        Array.isArray(fields["Availability"])
+          ? fields["Availability"].join(", ")
+          : fields["Availability"] ||
+            fields["Stock status"] ||
+            fields["availability"],
       blurb:
         fields["Short blurb"] ||
         fields["Blurb"] ||
@@ -118,11 +141,18 @@ class AirtableService {
       url: fields["URL"] || fields["Link"] || fields["Product URL"],
       mediaUrl,
       priceNote: fields["Price note"] || fields["Pricing"] || fields["Price"],
+      stalls: fields["Stalls"],
+      sleeps: fields["Sleeps"],
+      popouts: fields["Pop-outs"] ?? fields["Pop outs"] ?? fields["Popouts"],
+      dimensions: fields["Dimensions (in metres)"] || fields["Dimensions"],
+      chassis: fields["Chassis"],
+      livingArea: fields["Living area"],
+      horseArea: fields["Horse area"],
     };
   }
 
   async getProductInfo(params: ProductLookupParams): Promise<ProductInfo[]> {
-    const { id, query, limit = 3, view } = params;
+    const { id, query, limit = 8, view } = params;
     const table = this.productsTable;
     const viewName = view || this.productsView;
 
@@ -132,35 +162,46 @@ class AirtableService {
       return [this.normalize(data as AirtableRecord)];
     }
 
-    if (!query || !query.trim()) {
-      throw new Error("Please provide a product name or ID to look up.");
-    }
-
-    const filterByFormula = this.buildFilter(query.trim());
-    const searchParams: Record<string, string> = {
-      maxRecords: String(limit),
-      filterByFormula,
+    const fetchParams: Record<string, string> = {
+      maxRecords: "50",
     };
     if (viewName) {
-      searchParams.view = viewName;
+      fetchParams.view = viewName;
     }
 
-    const data = await this.fetchJson(encodeURIComponent(table), searchParams);
-    let records = (data.records as AirtableRecord[]) || [];
+    // Fetch a batch without formula to avoid field-name errors, then rank locally.
+    const data = await this.fetchJson(encodeURIComponent(table), fetchParams);
+    const records = (data.records as AirtableRecord[]) || [];
 
-    // Fallback: if no match, return the first few records to avoid empty responses
-    if (records.length === 0) {
-      const fallbackParams: Record<string, string> = {
-        maxRecords: String(limit),
+    const normalized = records.map((rec) => this.normalize(rec));
+
+    if (query && query.trim()) {
+      const q = query.toLowerCase();
+      const tokens = q.split(/[\s-]+/).filter(Boolean);
+      const scoreRecord = (info: ProductInfo): number => {
+        const haystack = [
+          info.displayName,
+          info.name,
+          info.model,
+          info.tonnage,
+          info.availability,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        let score = 0;
+        for (const t of tokens) {
+          if (!t) continue;
+          if (haystack.includes(t)) {
+            score += t.match(/^\d+$/) ? 3 : 2;
+          }
+        }
+        return score;
       };
-      if (viewName) {
-        fallbackParams.view = viewName;
-      }
-      const fallback = await this.fetchJson(encodeURIComponent(table), fallbackParams);
-      records = (fallback.records as AirtableRecord[]) || [];
+      normalized.sort((a, b) => scoreRecord(b) - scoreRecord(a));
     }
 
-    return records.map((rec) => this.normalize(rec));
+    return normalized.slice(0, limit);
   }
 }
 
