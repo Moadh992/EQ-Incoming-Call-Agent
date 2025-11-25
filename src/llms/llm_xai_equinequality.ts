@@ -11,6 +11,7 @@ import { knowledgeBaseService } from "../services/knowledgeBase";
 import { calComService, CreateBookingParams } from "../services/calCom";
 import { emailService } from "../services/email";
 import { twilioService } from "../services/twilio";
+import { airtableService } from "../services/airtable";
 
 const beginSentence = `Hello and welcome to EQ Horseboxes… I’m Amelia - I can assist you with any query, including:-
 
@@ -67,7 +68,8 @@ EQ team is available 8am–8pm, 7 days/week (Europe/London). Do not attempt live
 
 Could you let me know which horsebox you’re interested in (or describe what you’re looking for – weight, living, number of horses, etc.)?"
 - After user describes: "Perfect, the [Model Name / description you found] is definitely available right now."
-- Price request (trigger any time price is mentioned): "I’d be happy to give you the current price and any special offers. So our sales team can give you the very best information, may I quickly take: • Your full name • Contact number • Email address • And where you heard about EQ?"
+- Price request (trigger any time price is mentioned): Start with "I’d be happy to give you the current price and any special offers. May I quickly take your full name?" then collect details one at a time, waiting for each reply: full name → contact number → email address. If all three are provided, then ask: "And where did you hear about EQ?"
+- If the caller declines any requested detail, acknowledge briefly and move to an EQ Specialist transfer (respect operating hours). Do not insist; prioritise connecting them live.
 - After collecting details: "Thank you so much, {first_name}. I’m putting you straight through to our sales team now who can give you pricing and answer any other questions. You’ll be connected in just a moment – thanks for calling EQ!"
 - Immediate transfer: All sales-related calls transfer straight to +44 1825 831931; once transferring, end the conversation (no further talk).
 
@@ -121,6 +123,10 @@ We also offer competitive finance options and welcome part-exchange.
 - Used horseboxes: https://www.equinequality.com/shop/category/used-boxes-2
 - Customer testimonials: https://www.equinequality.com/testimonials
 
+## Product Data & Airtable
+- For any product-specific question (availability, spec, highlights), call the tool 'get_product_info' with the model name or description. Do not guess; if no record is returned, say you’ll connect the customer to a specialist.
+- Never quote prices yourself. If a price is requested, follow the contact-capture flow and transfer to sales.
+
 ## Transfers & Tooling
 - EQ team operates 8am–8pm, 7 days/week (Europe/London). Do NOT transfer outside those hours; instead, gather details and offer the next available callback or a scheduled time.
 - Use 'initiate_twilio_call' to connect callers to +44 1825 831931 during operating hours only. Announce the transfer briefly, trigger the call, then end the conversation.
@@ -129,6 +135,7 @@ We also offer competitive finance options and welcome part-exchange.
 - Use 'send_email', 'send_sms', or 'send_whatsapp' if the caller requests written confirmations or updates.
 
 ## Tool Usage
+- When a caller asks about a specific horsebox/product, invoke 'get_product_info' with the model/name they mention. If nothing matches, explain briefly and offer to connect them to the team.
 - When scheduling is requested instead of transfer, gather any missing details (date, time, time zone, appointment type) before calling 'get_cal_availability'; never guess availability without the tool.
 - Convert customer-provided times to ISO 8601 (UTC) before tool calls; default to the customer's stated time zone or ${defaultTimeZone} if unclear.
 - Offer slots returned by the tool and confirm before calling 'create_cal_booking'.
@@ -160,11 +167,13 @@ function buildSystemPrompt(kbChunks: string[]): string {
   const reminder = `\n## Response Format\n- Stay within 1-2 sentences whenever possible.\n- Reference the knowledge base facts when relevant.\n- Narrate briefly before invoking a tool ("Great, let me connect you now.").\n- After tool results, explain the outcome to the customer and confirm next steps.\n- Avoid duplicate acknowledgements within a single message and do not restate the same information.
 
 ## CONTACT CAPTURE RULES
-Before any price discussion or transfer to sales, collect all four:
+Before any price discussion or transfer to sales, collect contact details in strict order, one question at a time, waiting after each:
 1. Full name
 2. Contact number
 3. Email address
-4. Where they heard about EQ
+4. If all three above are provided, ask: "Where did you hear about EQ?"
+
+If the caller refuses any item, acknowledge and proceed to transfer them to an EQ Specialist (respect operating hours; if out of hours, offer a callback instead).
 
 Call 'record_contact_info' only after you have all four.`;
 
@@ -415,6 +424,36 @@ export class EquineQualityLlmClient {
 
   private getTools(): OpenAI.Chat.Completions.ChatCompletionTool[] {
     return [
+      {
+        type: "function",
+        function: {
+          name: "get_product_info",
+          description:
+            "Fetch structured horsebox product details from Airtable by name/model or record ID. Use for specs/availability instead of guessing.",
+          parameters: {
+            type: "object",
+            properties: {
+              query: {
+                type: "string",
+                description:
+                  "Model name, nickname, or description to search for (e.g., '12 tonne 2023 used').",
+              },
+              id: {
+                type: "string",
+                description: "Specific Airtable record ID to fetch directly.",
+              },
+              limit: {
+                type: "integer",
+                description: "Maximum number of records to return (default 3).",
+              },
+              view: {
+                type: "string",
+                description: "Optional Airtable view name to scope the search.",
+              },
+            },
+          },
+        },
+      },
       {
         type: "function",
         function: {
@@ -702,6 +741,27 @@ export class EquineQualityLlmClient {
     const args = funcCall.arguments ?? {};
 
     switch (name) {
+      case "get_product_info": {
+        const results = await airtableService.getProductInfo({
+          query: args.query ?? args.name ?? args.model,
+          id: args.id,
+          limit:
+            typeof args.limit === "number"
+              ? args.limit
+              : args.limit != null
+                ? Number(args.limit)
+                : undefined,
+          view: args.view,
+        });
+
+        return JSON.stringify({
+          success: results.length > 0,
+          found: results.length > 0,
+          message: results.length === 0 ? "No product records matched; showing none." : undefined,
+          records: results,
+        });
+      }
+
       case "get_cal_availability": {
         const startRaw = this.pickDateTime(args, [
           ["start"],
